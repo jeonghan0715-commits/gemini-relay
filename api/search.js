@@ -1,44 +1,66 @@
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-
+  res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
   if (req.method === "OPTIONS") return res.status(200).end();
 
-  const q = (req.query.q || req.body?.q || "").toString().trim();
-  if (!q) return res.status(400).json({ error: "q is required" });
+  const q = String(req.query.q || "").trim();
+  if (!q) return res.status(200).json({ items: [] });
 
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) return res.status(500).json({ error: "Missing GEMINI_API_KEY" });
-
-  const prompt = `
-검색어 "${q}"에 대해 한국 식단 기록 앱에서 쓸 수 있는 영양성분 후보 5개를 JSON 배열로만 답해줘.
-형식:
-[{"name":"음식명","serving_g":100,"kcal":130,"carbs":28,"protein":2.5,"fat":0.3,"source":"추정/인터넷기준"}]
-설명 문장이나 마크다운 코드블록 없이 JSON만 출력해.
-`;
+  const targetUrl = `https://www.dietshin.com/calorie/calorie_search.asp?query=${encodeURIComponent(q)}`;
 
   try {
-    const r = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          tools: [{ google_search: {} }]
-        })
+    const resp = await fetch(targetUrl, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Referer": "https://www.dietshin.com/calorie/calorie_main.asp",
+        "Accept-Language": "ko-KR,ko;q=0.9"
       }
-    );
+    });
 
-    const data = await r.json();
-    const rawText =
-      data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "[]";
-    const cleaned = rawText.replace(/```json|```/g, "").trim();
-    const items = JSON.parse(cleaned);
+    if (!resp.ok) {
+      return res.status(200).json({ items: [], source: "dietshin", blocked: true, status: resp.status });
+    }
 
-    return res.status(200).json({ query: q, items });
+    const buf = await resp.arrayBuffer();
+    let html = "";
+    try {
+      html = new TextDecoder("euc-kr").decode(buf);
+    } catch {
+      html = new TextDecoder("utf-8", { fatal: false }).decode(buf);
+    }
+
+    const items = [];
+    // 검색 결과 행/링크에서 음식명과 칼로리 추출 (다이어트신 마크업 변동 대비)
+    const rowMatches = [...html.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>|<li[^>]*class="[^"]*list[^"]*"[^>]*>([\s\S]*?)<\/li>/gi)];
+
+    for (const m of rowMatches) {
+      const rawBlock = m[1] || m[2] || "";
+      const text = rawBlock.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      const kcalMatch = text.match(/(\d{1,4}(?:\.\d+)?)\s*kcal/i);
+      if (!kcalMatch) continue;
+
+      const linkMatch = rawBlock.match(/<a[^>]*>([\s\S]*?)<\/a>/i);
+      const name = (linkMatch ? linkMatch[1] : text.split(/kcal/i)[0])
+        .replace(/<[^>]+>/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!name || name.length > 60) continue;
+
+      const servingMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:g|ml|인분)/i);
+      items.push({
+        name,
+        serving_g: servingMatch ? Number(servingMatch[1]) : 100,
+        kcal: Number(kcalMatch[1]),
+        carbs: 0,
+        protein: 0,
+        fat: 0,
+        source: "DietShin"
+      });
+      if (items.length >= 15) break;
+    }
+
+    return res.status(200).json({ items, source: "dietshin" });
   } catch (err) {
-    return res.status(500).json({ error: "Search relay failed", detail: String(err) });
+    return res.status(200).json({ items: [], source: "dietshin", error: String(err.message || err) });
   }
 }
